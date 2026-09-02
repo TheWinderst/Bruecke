@@ -78,12 +78,13 @@ final class DictionaryService {
         if term.count > 1500 {
             let parts = Self.splitForTranslation(term)
             var translated = [String?](repeating: nil, count: parts.count)
-            var anyFailed = false
+            var anyFailure: TranslateFailure?
             let group = DispatchGroup()
             for (i, part) in parts.enumerated() {
                 group.enter()
-                TranslateClient.simple(part, to: tl, engine: engine) { t, failed in
-                    translated[i] = t; if failed { anyFailed = true }
+                TranslateClient.simple(part, to: tl, engine: engine) { t, failure in
+                    translated[i] = t
+                    if failure != nil, anyFailure == nil { anyFailure = failure }
                     group.leave()
                 }
             }
@@ -92,7 +93,7 @@ final class DictionaryService {
                 var e = self.makeEntry(word: term, result: nil,
                                        translation: joined.isEmpty ? "—" : joined,
                                        alternates: [], english: nil, synonyms: [], examples: [],
-                                       translationFailed: joined.isEmpty && anyFailed)
+                                       translationFailure: joined.isEmpty ? anyFailure : nil)
                 e.kind = .phrase
                 e.posLabel = "metin"
                 HistoryStore.shared.record(term: cacheKey, entry: e)
@@ -105,11 +106,11 @@ final class DictionaryService {
             // Uzun metin: tek çeviri yeterli; ağ yükünü ve bekleme süresini azaltır.
             // (Daha önce İngilizce referans çevirisi de çekiliyordu, kart onu zaten
             // ayrı satırda göstermediği için kaldırıldı.)
-            TranslateClient.word(term, to: tl, engine: engine) { main, _, failed in
+            TranslateClient.word(term, to: tl, engine: engine) { main, _, failure in
                 DispatchQueue.main.async {
                     var e = self.makeEntry(word: term, result: nil, translation: main ?? "—",
                                            alternates: [], english: nil, synonyms: [], examples: [],
-                                           translationFailed: failed && main == nil)
+                                           translationFailure: main == nil ? failure : nil)
                     e.kind = .phrase
                     e.posLabel = term.count > 160 ? "metin" : "cümle"
                     HistoryStore.shared.record(term: cacheKey, entry: e)
@@ -156,7 +157,7 @@ final class DictionaryService {
 
         let engine = self.engine
 
-        TranslateClient.word(term, from: "tr", to: "de", engine: engine) { main, alts, failed in
+        TranslateClient.word(term, from: "tr", to: "de", engine: engine) { main, alts, failure in
             DispatchQueue.main.async {
                 let de = (main ?? "").trimmingCharacters(in: CharacterSet(charactersIn: " .,;!?"))
                 guard !de.isEmpty else {
@@ -164,7 +165,7 @@ final class DictionaryService {
                                       plural: nil, ipa: nil, praeteritum: nil, perfekt: nil,
                                       translation: "—", examples: [])
                     e.reverseQuery = term
-                    e.errorMessage = failed ? self.translateErrorMessage : "Almanca karşılık bulunamadı."
+                    e.errorMessage = failure.map { self.message(for: $0) } ?? "Almanca karşılık bulunamadı."
                     completion(e)
                     return
                 }
@@ -238,13 +239,15 @@ final class DictionaryService {
         var english: String?
         var synonyms: [String] = []
         var tatoebaEx: [Example] = []
-        var translationFailed = false
+        var translationFailure: TranslateFailure?
         let tl = targetLang
         let wiktDE = wikResult?.examplesDE ?? []
         var wiktExTR = [String?](repeating: nil, count: wiktDE.count)
 
         group.enter(); TranslateClient.word(word, to: tl, engine: engine) { m, a, f in
-            wordTR = m; alternates = a; if f { translationFailed = true }; group.leave()
+            wordTR = m; alternates = a
+            if f != nil, translationFailure == nil { translationFailure = f }
+            group.leave()
         }
         // Hedef dil Türkçe'yken İngilizce referans da çekilir; English modunda ana
         // çeviri zaten İngilizce olduğundan ikinci çağrı gereksizdir.
@@ -275,7 +278,7 @@ final class DictionaryService {
             }
             completion(self.makeEntry(word: word, result: wikResult, translation: wordTR ?? "—",
                                       alternates: alternates, english: english, synonyms: synonyms, examples: examples,
-                                      translationFailed: translationFailed && wordTR == nil))
+                                      translationFailure: wordTR == nil ? translationFailure : nil))
         }
     }
 
@@ -284,6 +287,16 @@ final class DictionaryService {
         targetLang == "tr"
             ? "Çeviri alınamadı — internet bağlantını kontrol et."
             : "Translation failed — check your internet connection."
+    }
+
+    // Kısıtlama (429) ayrı mesaj ister: internet çalışıyor, beklemek gerekiyor.
+    private func message(for failure: TranslateFailure) -> String {
+        if failure == .rateLimit {
+            return targetLang == "tr"
+                ? "Google çeviriyi geçici olarak kısıtladı — birkaç dakika sonra tekrar dene."
+                : "Google is temporarily rate-limiting translations — try again in a few minutes."
+        }
+        return translateErrorMessage
     }
 
     // Uzun metni cümle sonlarından (~) eşit parçalara böler; hiçbir parça limiti aşmaz.
@@ -309,7 +322,7 @@ final class DictionaryService {
 
     private func makeEntry(word: String, result: WiktionaryResult?, translation: String,
                            alternates: [String], english: String?, synonyms: [String], examples: [Example],
-                           translationFailed: Bool) -> WordEntry {
+                           translationFailure: TranslateFailure?) -> WordEntry {
         var kind: EntryKind = .other
         var gender: Gender = .none
         var posLabel = ""
@@ -353,8 +366,8 @@ final class DictionaryService {
                               alternates: alternates.isEmpty ? nil : alternates,
                               english: english,
                               synonyms: synonyms.isEmpty ? nil : synonyms)
-        if translationFailed {
-            entry.errorMessage = translateErrorMessage
+        if let translationFailure {
+            entry.errorMessage = message(for: translationFailure)
         }
         return entry
     }

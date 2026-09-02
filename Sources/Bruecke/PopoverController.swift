@@ -42,24 +42,32 @@ final class PopoverController {
         let anchor = screenPoint ?? storedAnchor ?? NSEvent.mouseLocation
         close()
 
-        let root = WordCardView(
-            entry: entry,
-            speaker: speaker,
-            onNavigate: { [weak self] word in self?.onNavigate?(word) },
-            onBack: canGoBack ? { [weak self] in self?.onBack?() } : nil,
-            onClose: { [weak self] in self?.dismissByUser() }
-        )
-        let hosting = NSHostingView(rootView: root)
+        // Ölçüm ve sınırlama kartın açıldığı ekrana göre yapılmalı; NSScreen.main
+        // klavye odağındaki ekranı verir, çok monitörlüde imlecin ekranı olmayabilir.
+        let screen = NSScreen.screens.first { $0.frame.contains(anchor) } ?? NSScreen.main
+
+        // İki aşamalı ölçüm: önce doğal boy (maxHeight nil). Doğal yükseklik ekrana
+        // sığmıyorsa kart kırpılmaz; içerik kaydırılabilir versiyonla (maxHeight
+        // dolu) yeniden kurulur ve yükseklik sığana sabitlenir.
+        let makeRoot: (CGFloat?) -> WordCardView = { maxHeight in
+            WordCardView(
+                entry: entry,
+                speaker: self.speaker,
+                onNavigate: { [weak self] word in self?.onNavigate?(word) },
+                onBack: canGoBack ? { [weak self] in self?.onBack?() } : nil,
+                onClose: { [weak self] in self?.dismissByUser() },
+                maxHeight: maxHeight
+            )
+        }
+        let hosting = NSHostingView(rootView: makeRoot(nil))
         hosting.layout()
         var size = hosting.fittingSize
 
-        // Çok uzun kartlar ekranın dışına taşmasın: yüksekliği görünür alana sığacak şekilde sınırla.
-        if let screen = NSScreen.main {
-            let maxH = screen.visibleFrame.height - 16
-            if size.height > maxH {
-                size.height = maxH
-                hosting.setFrameSize(size)
-            }
+        if let visible = screen?.visibleFrame, size.height > visible.height - 16 {
+            let maxH = visible.height - 16
+            hosting.rootView = makeRoot(maxH)
+            hosting.layout()
+            size.height = maxH
         }
 
         let panel = NSPanel(
@@ -76,7 +84,16 @@ final class PopoverController {
         panel.hasShadow = true
         panel.contentView = hosting
 
-        panel.setFrameOrigin(clamp(NSPoint(x: anchor.x, y: anchor.y - size.height), size: size))
+        // Kart varsayılan olarak anchor'ın altına açılır. Bu konum ekranın alt
+        // sınırının altına düşüyorsa ve anchor'ın üstünde yeterli yer varsa kart
+        // yukarı doğru açılır; sınır koruması her iki durumda da clamp'e düşer.
+        var origin = NSPoint(x: anchor.x, y: anchor.y - size.height)
+        if let visible = screen?.visibleFrame,
+           origin.y < visible.minY,
+           anchor.y + 6 + size.height <= visible.maxY - 8 {
+            origin.y = anchor.y + 6
+        }
+        panel.setFrameOrigin(clamp(origin, size: size, on: screen))
         panel.orderFrontRegardless()
         self.panel = panel
         self.currentEntry = entry
@@ -91,6 +108,8 @@ final class PopoverController {
     func showLoading(term: String, at screenPoint: NSPoint? = nil) {
         let anchor = screenPoint ?? storedAnchor ?? NSEvent.mouseLocation
         close()
+
+        let screen = NSScreen.screens.first { $0.frame.contains(anchor) } ?? NSScreen.main
 
         let root = LoadingCardView(term: term)
         let hosting = NSHostingView(rootView: root)
@@ -111,7 +130,7 @@ final class PopoverController {
         panel.hasShadow = true
         panel.contentView = hosting
 
-        panel.setFrameOrigin(clamp(NSPoint(x: anchor.x, y: anchor.y - size.height), size: size))
+        panel.setFrameOrigin(clamp(NSPoint(x: anchor.x, y: anchor.y - size.height), size: size, on: screen))
         panel.orderFrontRegardless()
         self.panel = panel
         storedAnchor = anchor
@@ -134,6 +153,8 @@ final class PopoverController {
     // (present → show) bu panel otomatik kapanır (show önce close() çağırır).
     func showSearch(at screenPoint: NSPoint, onSubmit: @escaping (String, LookupDirection) -> Void) {
         close()
+
+        let screen = NSScreen.screens.first { $0.frame.contains(screenPoint) } ?? NSScreen.main
 
         let root = DictionarySearchView(onSubmit: onSubmit)
         let hosting = NSHostingView(rootView: root)
@@ -163,7 +184,7 @@ final class PopoverController {
         hosting.layer?.masksToBounds = true
         panel.contentView = hosting
 
-        panel.setFrameOrigin(clamp(NSPoint(x: screenPoint.x, y: screenPoint.y - size.height), size: size))
+        panel.setFrameOrigin(clamp(NSPoint(x: screenPoint.x, y: screenPoint.y - size.height), size: size, on: screen))
         NSApp.activate(ignoringOtherApps: true)   // menü çubuğu uygulaması → alan odak alabilsin
         panel.makeKeyAndOrderFront(nil)
         panel.invalidateShadow()
@@ -177,7 +198,12 @@ final class PopoverController {
     // Dışarı tıklama ve ESC ile kapatma izleyicileri (hem kart hem arama kutusu için).
     private func installDismissMonitors() {
         clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.dismissByUser()
+            guard let self else { return }
+            // Kaydırma çubuğunu fareyle sürüklemek kartı kapatmasın: tıklama noktası
+            // panel çerçevesi içindeyse karta dokunulmuş demektir, kapatmadan dön.
+            // (mouseLocation, mouseDown anında global koordinatta tıklama noktasıdır.)
+            if let frame = self.panel?.frame, frame.contains(NSEvent.mouseLocation) { return }
+            self.dismissByUser()
         }
         // ESC ile kapatma: panel anahtar olmayabileceği için hem yerel hem genel izleyici koy.
         escMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
@@ -196,12 +222,13 @@ final class PopoverController {
         onUserDismiss?()
     }
 
-    private func clamp(_ origin: NSPoint, size: NSSize) -> NSPoint {
-        guard let screen = NSScreen.main else { return origin }
-        let visible = screen.visibleFrame
+    // max en dışta: kart ekrandan büyük olsa bile alt/sol kenarın dışına inmez;
+    // eski sırada (min dışta) dev kart origin'i ekran altına kaydırıyordu.
+    private func clamp(_ origin: NSPoint, size: NSSize, on screen: NSScreen?) -> NSPoint {
+        guard let visible = screen?.visibleFrame else { return origin }
         var p = origin
-        p.x = min(max(p.x, visible.minX + 8), visible.maxX - size.width - 8)
-        p.y = min(max(p.y, visible.minY + 8), visible.maxY - size.height - 8)
+        p.x = max(min(p.x, visible.maxX - size.width - 8), visible.minX + 8)
+        p.y = max(min(p.y, visible.maxY - size.height - 8), visible.minY + 8)
         return p
     }
 

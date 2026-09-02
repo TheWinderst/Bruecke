@@ -10,6 +10,9 @@ struct WordCardView: View {
     var onNavigate: ((String) -> Void)? = nil
     var onBack: (() -> Void)? = nil
     var onClose: (() -> Void)? = nil
+    // Uzun çevirilerde kart ekrana sığmayabilir: doluysa gövde bu yükseklikte
+    // sabitlenip dikey kaydırmaya alınır. nil → doğal boyut (mevcut davranış).
+    var maxHeight: CGFloat? = nil
 
     @StateObject private var coach = PronunciationCoach()
     @ObservedObject private var saved = SavedStore.shared
@@ -26,7 +29,7 @@ struct WordCardView: View {
                 PracticeView(coach: coach, target: entry.lemma, accent: Theme.blue)
                     .transition(.opacity)
             } else {
-                content
+                scrollableContent
                     .transition(.opacity)
             }
         }
@@ -35,6 +38,20 @@ struct WordCardView: View {
         .animation(.easeInOut(duration: 0.22), value: coach.isActive)
         // Kart kapatılırsa (popover dışına tıklama vb.) ses motoru/tanıma görevi sızmasın.
         .onDisappear { coach.reset() }
+    }
+
+    // Kaydırma cam yüzeyin İÇİNDE olmalı: en dıştaki .modifier(GlassCardBG())
+    // sırası korunur, burada yalnızca gövde sarmalanır. İçerik 24px yuvarlağa
+    // kırpılır ki kaydırılan bölüm köşelerden taşmasın (başlık dahil tamamı kayar).
+    @ViewBuilder private var scrollableContent: some View {
+        if let maxHeight {
+            ScrollView(.vertical, showsIndicators: true) { content }
+                .frame(height: maxHeight)
+                .scrollBounceBehavior(.basedOnSize)
+                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        } else {
+            content
+        }
     }
 
     private var content: some View {

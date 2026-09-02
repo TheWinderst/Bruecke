@@ -1,14 +1,26 @@
 import Foundation
 
 // Çeviri kaynağı soyutlaması.
-//  • .google : Google'ın anahtarsız/halka açık çeviri ucu — en iyi Almanca→Türkçe
+//  • .google : Google'ın anahtarsız/halka açık çeviri uçları — en iyi Almanca→Türkçe
 //              kalitesi ve "diğer anlamlar" alternatifleri. Varsayılan. (Resmî değildir;
 //              Google ile bağlantılı değildir — README'deki nota bakınız.)
+//              Kısıtlamaya (HTTP 429) karşı üç katmanlı zincir: asıl uç → Chrome
+//              sözlük eklentisinin ucu (ayrı kota sınıfı) → MyMemory (bağımsız,
+//              günlük ~5000 kelime ücretsiz). Kısıtlama anında bir sonrakine
+//              geçilir; kullanıcı beklemez, kart yine çeviriyle dolar.
 //  • .libre  : LibreTranslate — tamamen açık kaynak bir alternatif. Tek bir çeviri döner,
 //              alternatif anlam vermez ve çalışan bir sunucu gerektirir.
 enum TranslateEngineConfig {
     case google
     case libre(endpoint: String)
+}
+
+// Çevirinin neden başarısız olduğu — kart doğru mesajı gösterebilsin diye ayrılır.
+// .rateLimit: tüm ücretsiz uçlar IP'yi geçici olarak kısıtladı (HTTP 429 / kota);
+//             internet kesik değildir, bekleyip tekrar denemek işe yarar.
+enum TranslateFailure {
+    case network
+    case rateLimit
 }
 
 enum TranslateClient {
@@ -19,16 +31,55 @@ enum TranslateClient {
         return URLSession(configuration: c)
     }()
 
-    // Ana çeviri + (varsa) alternatif anlamlar. failed=true → ağ/sunucu hatası (boş sonuçtan ayırt edilir).
+    // İstek kapısı: aynı uca giden istekler arasına minimum boşluk koyar (eşzamanlı
+    // patlamalar 429'u birebir tetikliyordu) ve 429 gelince ucu soğutur. Soğuma
+    // sırasında isBlocked=true döner — zincir bir sonraki uca anında geçer, kimse
+    // soğumayı beklemez. Her Google ucu kendi kota sınıfına sahip olduğu için
+    // ayrı kapı kullanır; MyMemory'nin kendi kota yönetimi olduğundan kapısızdır.
+    private final class Gate {
+        private let spacing: TimeInterval
+        private let lock = NSLock()
+        private var nextSlot = Date.distantPast
+        private var blockedUntil = Date.distantPast
+
+        init(spacing: TimeInterval) { self.spacing = spacing }
+
+        var isBlocked: Bool {
+            lock.lock(); defer { lock.unlock() }
+            return blockedUntil > Date()
+        }
+
+        // Ucu verilen süre boyunca kapatır; süre uzarsa en uzunu geçerli kalır.
+        func coolDown(_ seconds: TimeInterval) {
+            lock.lock()
+            blockedUntil = max(blockedUntil, Date().addingTimeInterval(seconds))
+            lock.unlock()
+        }
+
+        func schedule(_ work: @escaping () -> Void) {
+            lock.lock()
+            let fireAt = max(Date(), nextSlot, blockedUntil)
+            nextSlot = fireAt.addingTimeInterval(spacing)
+            lock.unlock()
+            DispatchQueue.global().asyncAfter(
+                deadline: .now() + fireAt.timeIntervalSinceNow, execute: work)
+        }
+    }
+
+    private static let mainGate = Gate(spacing: 0.3)
+    private static let auxGate = Gate(spacing: 0.3)
+
+    // Ana çeviri + (varsa) alternatif anlamlar. failure != nil → zincirin tüm
+    // halkaları başarısız (boş sonuçtan ayırt edilir).
     static func word(_ text: String, from sl: String = "de", to tl: String,
                      engine: TranslateEngineConfig,
-                     completion: @escaping (_ main: String?, _ alternates: [String], _ failed: Bool) -> Void) {
+                     completion: @escaping (_ main: String?, _ alternates: [String], _ failure: TranslateFailure?) -> Void) {
         switch engine {
         case .google:
-            googleWord(text, sl: sl, tl: tl, completion: completion)
+            chain(text, sl: sl, tl: tl, wantAlts: true, completion: completion)
         case .libre(let endpoint):
-            libre(text, sl: sl, tl: tl, endpoint: endpoint) { main, failed in
-                completion(main, [], failed)
+            libre(text, sl: sl, tl: tl, endpoint: endpoint) { main, failure in
+                completion(main, [], failure)
             }
         }
     }
@@ -36,43 +87,135 @@ enum TranslateClient {
     // Tek yönlü düz çeviri (alternatifsiz) — İngilizce ve örnek cümleler için.
     static func simple(_ text: String, from sl: String = "de", to tl: String,
                        engine: TranslateEngineConfig,
-                       completion: @escaping (_ result: String?, _ failed: Bool) -> Void) {
+                       completion: @escaping (_ result: String?, _ failure: TranslateFailure?) -> Void) {
         switch engine {
         case .google:
-            googleSimple(text, sl: sl, tl: tl, completion: completion)
+            chain(text, sl: sl, tl: tl, wantAlts: false) { main, _, failure in
+                completion(main, failure)
+            }
         case .libre(let endpoint):
             libre(text, sl: sl, tl: tl, endpoint: endpoint, completion: completion)
         }
     }
 
-    // MARK: - Google
+    // MARK: - Google zinciri
 
-    private static func googleWord(_ text: String, sl: String, tl: String,
-                                   completion: @escaping (String?, [String], Bool) -> Void) {
-        guard let url = googleURL(text, sl: sl, tl: tl, extra: "&dt=bd") else { completion(nil, [], true); return }
+    // asıl uç → Chrome sözlük ucu → MyMemory. Bir halka kısıtlıysa/boş döndüyse
+    // sorulmadan sonrakine geçilir; sonuç ilk başarılı halkadan gelir.
+    private static func chain(_ text: String, sl: String, tl: String, wantAlts: Bool,
+                              completion: @escaping (String?, [String], TranslateFailure?) -> Void) {
+        primary(text, sl: sl, tl: tl) { main, alts, failure in
+            if let main {
+                completion(main, wantAlts ? alts : [], nil)
+                return
+            }
+            guard failure != nil else { completion(nil, [], .network); return }
+            clients5(text, sl: sl, tl: tl) { second, failure2 in
+                if let second {
+                    completion(second, [], nil)
+                    return
+                }
+                myMemory(text, sl: sl, tl: tl, wantAlts: wantAlts) { third, alts3, failure3 in
+                    completion(third, alts3, failure3 ?? failure2 ?? failure)
+                }
+            }
+        }
+    }
+
+    // 1) Asıl uç (translate_a/single, client=gtx): en iyi kalite + alternatifler.
+    private static func primary(_ text: String, sl: String, tl: String,
+                                completion: @escaping (String?, [String], TranslateFailure?) -> Void) {
+        if mainGate.isBlocked { completion(nil, [], .rateLimit); return }
+        guard let url = googleSingleURL(text, sl: sl, tl: tl, extra: "&dt=bd") else {
+            completion(nil, [], .network); return
+        }
+        mainGate.schedule {
+            session.dataTask(with: url) { data, response, error in
+                if let http = response as? HTTPURLResponse, http.statusCode == 429 {
+                    alog("translate http 429 — asıl uç 2dk soğutuluyor, yedek uca geçiliyor")
+                    mainGate.coolDown(120)
+                    completion(nil, [], .rateLimit)
+                    return
+                }
+                if let fail = classifyFailure(data, response, error) {
+                    completion(nil, [], fail); return
+                }
+                var alts: [String] = []
+                let main = joinedTranslation(from: data)
+                if let data, let json = try? JSONSerialization.jsonObject(with: data) as? [Any],
+                   json.count > 1, let dict = json[1] as? [Any] {
+                    for grp in dict {
+                        if let g = grp as? [Any], g.count > 1, let terms = g[1] as? [String] {
+                            for term in terms where !alts.contains(term) { alts.append(term) }
+                        }
+                    }
+                }
+                if let m = main { alts.removeAll { $0.caseInsensitiveCompare(m) == .orderedSame } }
+                completion(main, Array(alts.prefix(4)), nil)
+            }.resume()
+        }
+    }
+
+    // 2) Chrome sözlük eklentisinin ucu (clients5, client=dict-chrome-ex): aynı
+    // Google kalitesi, ayrı kota sınıfı. Yanıt ["çeviri"] biçiminde düz dizidir.
+    private static func clients5(_ text: String, sl: String, tl: String,
+                                 completion: @escaping (String?, TranslateFailure?) -> Void) {
+        if auxGate.isBlocked { completion(nil, .rateLimit); return }
+        guard let q = encode(text),
+              let url = URL(string: "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=\(sl)&tl=\(tl)&q=\(q)")
+        else { completion(nil, .network); return }
+        auxGate.schedule {
+            session.dataTask(with: url) { data, response, error in
+                if let http = response as? HTTPURLResponse, http.statusCode == 429 {
+                    alog("translate(clients5) http 429 — uç 2dk soğutuluyor")
+                    auxGate.coolDown(120)
+                    completion(nil, .rateLimit)
+                    return
+                }
+                if let fail = classifyFailure(data, response, error) { completion(nil, fail); return }
+                if let data, let json = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+                    let parts = json.compactMap { $0 as? String }
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    let joined = parts.joined(separator: " ")
+                    if !joined.isEmpty { completion(joined, nil); return }
+                }
+                completion(nil, .network)
+            }.resume()
+        }
+    }
+
+    // 3) MyMemory: Google'dan bağımsız çeviri belleği. matches alanındaki girdiler
+    // alternatif anlam olarak da değerlendirilir.
+    private static func myMemory(_ text: String, sl: String, tl: String, wantAlts: Bool,
+                                 completion: @escaping (String?, [String], TranslateFailure?) -> Void) {
+        guard let q = encode(text),
+              let url = URL(string: "https://api.mymemory.translated.net/get?q=\(q)&langpair=\(sl)|\(tl)")
+        else { completion(nil, [], .network); return }
         session.dataTask(with: url) { data, response, error in
-            if transportFailed(data, response, error) { completion(nil, [], true); return }
+            if let fail = classifyFailure(data, response, error) { completion(nil, [], fail); return }
+            guard let data,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let rd = obj["responseData"] as? [String: Any],
+                  let t = rd["translatedText"] as? String
+            else { completion(nil, [], .network); return }
+            let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Kota bitince çeviri yerine uyarı metni döner — bunu sonuç sayma.
+            if trimmed.isEmpty || trimmed.uppercased().hasPrefix("MYMEMORY WARNING")
+                || (obj["quotaFinished"] as? Bool == true) {
+                completion(nil, [], .rateLimit)
+                return
+            }
             var alts: [String] = []
-            let main = joinedTranslation(from: data)
-            if let data, let json = try? JSONSerialization.jsonObject(with: data) as? [Any],
-               json.count > 1, let dict = json[1] as? [Any] {
-                for grp in dict {
-                    if let g = grp as? [Any], g.count > 1, let terms = g[1] as? [String] {
-                        for term in terms where !alts.contains(term) { alts.append(term) }
+            if wantAlts, let matches = obj["matches"] as? [[String: Any]] {
+                for m in matches {
+                    if let tr = m["translation"] as? String, !tr.isEmpty,
+                       tr.caseInsensitiveCompare(trimmed) != .orderedSame, !alts.contains(tr) {
+                        alts.append(tr)
                     }
                 }
             }
-            if let m = main { alts.removeAll { $0.caseInsensitiveCompare(m) == .orderedSame } }
-            completion(main, Array(alts.prefix(4)), false)
-        }.resume()
-    }
-
-    private static func googleSimple(_ text: String, sl: String, tl: String,
-                                     completion: @escaping (String?, Bool) -> Void) {
-        guard let url = googleURL(text, sl: sl, tl: tl, extra: "") else { completion(nil, true); return }
-        session.dataTask(with: url) { data, response, error in
-            if transportFailed(data, response, error) { completion(nil, true); return }
-            completion(joinedTranslation(from: data), false)
+            completion(trimmed, Array(alts.prefix(4)), nil)
         }.resume()
     }
 
@@ -86,7 +229,7 @@ enum TranslateClient {
         return joined.isEmpty ? nil : joined
     }
 
-    private static func googleURL(_ text: String, sl: String, tl: String, extra: String) -> URL? {
+    private static func googleSingleURL(_ text: String, sl: String, tl: String, extra: String) -> URL? {
         guard let q = encode(text) else { return nil }
         return URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=\(sl)&tl=\(tl)&dt=t\(extra)&q=\(q)")
     }
@@ -94,22 +237,22 @@ enum TranslateClient {
     // MARK: - LibreTranslate
 
     private static func libre(_ text: String, sl: String, tl: String, endpoint: String,
-                              completion: @escaping (String?, Bool) -> Void) {
+                              completion: @escaping (String?, TranslateFailure?) -> Void) {
         let base = endpoint.trimmingCharacters(in: .whitespaces).hasSuffix("/")
             ? String(endpoint.dropLast()) : endpoint.trimmingCharacters(in: .whitespaces)
-        guard let url = URL(string: base + "/translate") else { completion(nil, true); return }
+        guard let url = URL(string: base + "/translate") else { completion(nil, .network); return }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let body: [String: Any] = ["q": text, "source": sl, "target": tl, "format": "text"]
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         session.dataTask(with: req) { data, response, error in
-            if transportFailed(data, response, error) { completion(nil, true); return }
+            if let fail = classifyFailure(data, response, error) { completion(nil, fail); return }
             if let data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let t = obj["translatedText"] as? String, !t.isEmpty {
-                completion(t, false)
+                completion(t, nil)
             } else {
-                completion(nil, true)
+                completion(nil, .network)
             }
         }.resume()
     }
@@ -122,12 +265,14 @@ enum TranslateClient {
         return text.addingPercentEncoding(withAllowedCharacters: allowed)
     }
 
-    private static func transportFailed(_ data: Data?, _ response: URLResponse?, _ error: Error?) -> Bool {
-        if error != nil { return true }
+    // Taşıma/HTTP hatasını sınıflar. 429'u ayırır ki kart "internet yok" yerine
+    // "geçici kısıtlama" diyebilsin; geri kalan her hata .network'tür.
+    private static func classifyFailure(_ data: Data?, _ response: URLResponse?, _ error: Error?) -> TranslateFailure? {
+        if error != nil { return .network }
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             alog("translate http \(http.statusCode) host=\(http.url?.host ?? "?")")
-            return true
+            return http.statusCode == 429 ? .rateLimit : .network
         }
-        return data == nil
+        return data == nil ? .network : nil
     }
 }
