@@ -121,50 +121,95 @@ struct WordCardView: View {
         .padding(18)
     }
 
+    // Başlık tek satıra sığmazsa (uzun kelime + IPA + düğmeler aynı satırda
+    // sıkışınca SwiftUI kelimeyi harf harf kırıyordu) ViewThatFits kelimeyi
+    // kendi tam genişlikte satırına taşır: chrome üstte, kelime altta.
     private var header: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            if let onBack {
-                Button(action: onBack) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .background(.quaternary, in: Circle())
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help("Önceki karta dön")
-            }
-            if let tag {
-                Text(tag.text)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(tag.color)
-                    .padding(.horizontal, 9).padding(.vertical, 3)
-                    .background(tag.color.opacity(0.18), in: RoundedRectangle(cornerRadius: 6))
-            }
-            if !entry.isLongText {
-                headwordText
-                    .font(.system(size: headwordSize, weight: .semibold))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 8)
-            if let ipa = entry.ipa {
-                Text(ipa).font(.system(size: 13)).foregroundStyle(.tertiary)
-            }
-            speakerButton
-            if let onClose {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.tertiary)
-                        .frame(width: 22, height: 22)
-                        .background(.quaternary, in: Circle())
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help("Kapat")
-            }
+        ViewThatFits(in: .horizontal) {
+            compactHeader
+            stackedHeader
         }
+    }
+
+    private var compactHeader: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            backButton
+            tagChip
+            if !entry.isLongText { headwordLine }
+            Spacer(minLength: 8)
+            ipaText
+            speakerButton
+            closeButton
+        }
+    }
+
+    private var stackedHeader: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 10) {
+                backButton
+                tagChip
+                Spacer(minLength: 8)
+                ipaText
+                speakerButton
+                closeButton
+            }
+            if !entry.isLongText { headwordLine }
+        }
+    }
+
+    @ViewBuilder private var backButton: some View {
+        if let onBack {
+            Button(action: onBack) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .background(.quaternary, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Önceki karta dön")
+        }
+    }
+
+    @ViewBuilder private var tagChip: some View {
+        if let tag {
+            Text(tag.text)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(tag.color)
+                .padding(.horizontal, 9).padding(.vertical, 3)
+                .background(tag.color.opacity(0.18), in: RoundedRectangle(cornerRadius: 6))
+        }
+    }
+
+    @ViewBuilder private var ipaText: some View {
+        if let ipa = entry.ipa {
+            Text(ipa).font(.system(size: 13)).foregroundStyle(.tertiary)
+        }
+    }
+
+    @ViewBuilder private var closeButton: some View {
+        if let onClose {
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.tertiary)
+                    .frame(width: 22, height: 22)
+                    .background(.quaternary, in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Kapat")
+        }
+    }
+
+    // Başlık metni asla harf harf bölünmez: tek satırda sığmazsa punto küçülür,
+    // çok kelimelikse yalnızca kelime sınırından sarılır.
+    private var headwordLine: some View {
+        headwordText
+            .font(.system(size: headwordSize, weight: .semibold))
+            .fixedSize(horizontal: false, vertical: true)
+            .modifier(NoMidWordBreak(text: entry.lemma))
     }
 
     private var speakerButton: some View {
@@ -201,6 +246,8 @@ struct WordCardView: View {
         VStack(spacing: 4) {
             Text(text)
                 .font(.system(size: 13, weight: .medium)).foregroundStyle(.primary)
+                // Hap sıkışırsa kelimeyi harf harf kırmak yerine puntoyu küçült.
+                .lineLimit(1).minimumScaleFactor(0.5)
                 .padding(.horizontal, 9).padding(.vertical, 4)
                 .background(.quaternary, in: Capsule())
             Text(label).font(.system(size: 10)).foregroundStyle(.tertiary)
@@ -231,6 +278,7 @@ struct WordCardView: View {
                 Text(entry.translation)
                     .font(.system(size: 22, weight: .semibold)).foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .modifier(NoMidWordBreak(text: entry.translation))
             }
             if let err = entry.errorMessage {
                 Label(err, systemImage: "wifi.exclamationmark")
@@ -425,6 +473,25 @@ struct GlassBtn: ViewModifier {
     }
 }
 
+// MARK: - Kelime bölünme koruması
+
+// Tek kelimelik metin asla harf harf bölünmesin: satır taşmasında SwiftUI nokta
+// koymadan harf bazlı kırar; puntoyu küçülterek (minimumScaleFactor) tek satırda
+// tutmak bunu engeller. Çok kelimelik metin ise kelimeler arasından sarılmaya
+// devam eder — cümlelerde satır sonu doğaldır, kelime içinde asla olmamalı.
+struct NoMidWordBreak: ViewModifier {
+    let text: String
+    var minScale: CGFloat = 0.45
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if text.contains(" ") {
+            content
+        } else {
+            content.lineLimit(1).minimumScaleFactor(minScale)
+        }
+    }
+}
+
 // MARK: - Akıcı düzen (tıklanabilir kelime hapları satırlara bölünür)
 
 // SwiftUI'nin yatay HStack'i tek satırda taşır; bu küçük düzen, hapları satır
@@ -514,6 +581,7 @@ struct ListeningContent: View {
                 Text("Şimdi söyle").font(.system(size: 13, weight: .medium)).foregroundStyle(.primary)
             }
             Text(target).font(.system(size: 23, weight: .semibold)).foregroundStyle(.primary)
+                .modifier(NoMidWordBreak(text: target))
 
             // 4 saniyelik dinleme penceresini gösteren ince çubuk.
             Capsule().fill(.quaternary)

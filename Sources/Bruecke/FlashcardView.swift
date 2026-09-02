@@ -138,7 +138,7 @@ struct FlashcardView: View {
                 Text(entry.displayHeadword)
                     .font(.system(size: 26, weight: .semibold))
                     .multilineTextAlignment(.center)
-                    .minimumScaleFactor(0.6)
+                    .modifier(NoMidWordBreak(text: entry.displayHeadword))
                 HStack(spacing: 14) {
                     Button {
                         speaker.speak(entry.displayHeadword)
@@ -163,7 +163,7 @@ struct FlashcardView: View {
                 Text(entry.translation)
                     .font(.system(size: 24, weight: .semibold))
                     .multilineTextAlignment(.center)
-                    .minimumScaleFactor(0.6)
+                    .modifier(NoMidWordBreak(text: entry.translation))
                 if entry.kind == .verb, let p = entry.praeteritum {
                     Text("\(entry.lemma) → \(p)\(entry.perfekt.map { " → \($0)" } ?? "")")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
