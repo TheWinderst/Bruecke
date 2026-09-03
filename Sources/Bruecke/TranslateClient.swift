@@ -140,16 +140,31 @@ enum TranslateClient {
                 if let fail = classifyFailure(data, response, error) {
                     completion(nil, [], fail); return
                 }
+                // Sözlük hücresi (dt=bd) insan onaylı karşılıklar taşır ve tek
+                // kelimede makine çevirisinden iyidir: "überrumpeln" makinede
+                // "sürpriz" çıkarken sözlükte "şaşırtmak / gafil avlamak" vardır.
+                // Hücrenin konumu isteğe göre değişir (yalnız bd: dizin 1,
+                // dt=t ile birlikte: dizin 3) — bu yüzden tüm üst düzey diziler
+                // taranır; içinde [tür etiketi, terim listesi] biçiminde grup
+                // barındıran dizi sözlük hücresidir. Cümle dizisinin grupları
+                // ikinci öğe olarak düz metin taşıdığından yanlış eşleşmez.
+                // Cümle ve uzun metinde hücre yoktur; makine çevirisi ana
+                // sonuç olarak kalır.
                 var alts: [String] = []
-                let main = joinedTranslation(from: data)
-                if let data, let json = try? JSONSerialization.jsonObject(with: data) as? [Any],
-                   json.count > 1, let dict = json[1] as? [Any] {
-                    for grp in dict {
-                        if let g = grp as? [Any], g.count > 1, let terms = g[1] as? [String] {
-                            for term in terms where !alts.contains(term) { alts.append(term) }
+                if let data, let json = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+                    for node in json {
+                        guard let board = node as? [Any] else { continue }
+                        for grp in board {
+                            guard let g = grp as? [Any], g.count > 1,
+                                  g[0] is String, let terms = g[1] as? [String]
+                            else { continue }
+                            for t in terms where !alts.contains(where: { $0.caseInsensitiveCompare(t) == .orderedSame }) {
+                                alts.append(t)
+                            }
                         }
                     }
                 }
+                let main = alts.first ?? joinedTranslation(from: data)
                 if let m = main { alts.removeAll { $0.caseInsensitiveCompare(m) == .orderedSame } }
                 completion(main, Array(alts.prefix(4)), nil)
             }.resume()
