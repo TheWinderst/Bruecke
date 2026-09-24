@@ -75,7 +75,7 @@ struct SettingsView: View {
                     .font(.system(size: 11)).foregroundStyle(.secondary)
             }
             Section("Bilgi") {
-                LabeledContent("Sürüm", value: "Brücke 1.5")
+                LabeledContent("Sürüm", value: appVersion)
             }
         }
         .formStyle(.grouped)
@@ -85,6 +85,12 @@ struct SettingsView: View {
 
     private var currentHotKeyLabel: String {
         HotKey.displayString(keyCode: settings.hotKeyKeyCode, modifiers: settings.hotKeyModifiers)
+    }
+
+    // Sürüm paketten okunur (build.sh Info.plist'e yazar); paket yoksa yedeğe düşer.
+    private var appVersion: String {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        return "Brücke \(version ?? "1.5.2")"
     }
 
     private func startCapture() {

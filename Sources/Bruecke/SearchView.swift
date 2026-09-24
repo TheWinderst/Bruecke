@@ -6,8 +6,10 @@ import AppKit
 // ⌘⇧D'ye basınca açılır. Kartla aynı cam yüzeyi ve native tipografiyi kullanır.
 struct DictionarySearchView: View {
     let onSubmit: (String, LookupDirection) -> Void
+    // Açılışta dolu gelen metin: --arama bayrağı kelimeyi önceden yazar.
+    let initialText: String
 
-    @State private var text = ""
+    @State private var text: String
     @State private var loading = false
     // Arama yönü; son seçim hatırlanır. Yazıda Türkçe/Almanca harf ipucu varsa
     // DictionaryService yönü kendisi düzeltir, düğme yanlış kalsa bile sonuç doğrudur.
@@ -21,6 +23,12 @@ struct DictionarySearchView: View {
     // geçmişle sabitlenir (panel ömrü boyunca değişmez, yerleşim kaymaz).
     private let recents: [WordEntry] = AppSettings.shared.keepHistory
         ? HistoryStore.shared.recent(5) : []
+
+    init(initialText: String = "", onSubmit: @escaping (String, LookupDirection) -> Void) {
+        self.initialText = initialText
+        self.onSubmit = onSubmit
+        _text = State(initialValue: initialText)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {

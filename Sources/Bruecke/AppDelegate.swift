@@ -46,6 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.onBack = { [weak self] in self?.navigateBack() }
         NSApp.servicesProvider = self
         promptForAccessibilityIfNeeded()
+        handleLaunchArguments()
     }
 
     private func setUpStatusItem() {
@@ -105,13 +106,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Yazıp çevirme kutusunu imlecin olduğu yerde açar (menü çubuğundan çağrılınca
     // sağ üstte belirir). Enter'a basınca kelimeyi arayıp kartı gösterir.
-    private func presentSearch() {
-        popover.showSearch(at: NSEvent.mouseLocation) { [weak self] term, direction in
+    // nokta/prefill doluysa kutu o noktada, o metinle dolu açılır (--arama bayrağı).
+    private func presentSearch(at screenPoint: NSPoint? = nil, prefill: String = "") {
+        popover.showSearch(at: screenPoint ?? NSEvent.mouseLocation, initialText: prefill) { [weak self] term, direction in
             guard let self else { return }
-            self.lookupGeneration += 1
-            // Çapa vermiyoruz: sonuç kartı arama kutusunun olduğu noktada açılır.
-            self.lookupAndShow(term, direction: direction, gen: self.lookupGeneration, at: nil)
+            self.submitSearch(term, direction: direction)
         }
+    }
+
+    // Yazma kutusunun Enter'ının koşturduğu arama; --arama bayrağı da aynı yolu kullanır.
+    private func submitSearch(_ term: String, direction: LookupDirection) {
+        lookupGeneration += 1
+        // Çapa vermiyoruz: sonuç kartı arama kutusunun olduğu noktada açılır.
+        lookupAndShow(term, direction: direction, gen: lookupGeneration, at: nil)
     }
 
     @objc func translateService(_ pboard: NSPasteboard, userData: String?, error: AutoreleasingUnsafeMutablePointer<NSString>?) {
@@ -159,6 +166,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func showSample() {
         guard let entry = SampleDictionary.lookup("apfel") else { return }
         present(entry, at: NSEvent.mouseLocation)
+    }
+
+    // --ornek-kart: aynı örnek kart, imleç yerine ekranın ortasında.
+    private func showSampleCentered() {
+        guard let entry = SampleDictionary.lookup("apfel") else { return }
+        present(entry, at: screenCenter())
+    }
+
+    private func screenCenter() -> NSPoint {
+        guard let frame = NSScreen.main?.visibleFrame else { return NSPoint(x: 640, y: 400) }
+        return NSPoint(x: frame.midX, y: frame.midY)
     }
 
     @objc private func showSaved() {
@@ -236,6 +254,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func quit() {
         NSApp.terminate(nil)
+    }
+
+    // Belgelendirme ve geliştirme bayrakları: README ekran görüntüleri ile tanıtım
+    // videosu için pencereleri komut satırından açar. Bir arada kullanılabilir.
+    //   --ornek-kart                       örnek kartı imleç yerine ekran ortasında açar
+    //   --arama <kelime>                   yazma kutusunu ortada açar, kelimeyi doldurup arar
+    //   --tekrar --kayitli --ayarlar       ilgili pencereyi açar
+    //   --ekran-goruntusu-kapat <saniye>   N saniye sonra uygulamayı kapatır
+    private func handleLaunchArguments() {
+        let args = ProcessInfo.processInfo.arguments
+        var actions: [() -> Void] = []
+        var quitAfter: TimeInterval?
+
+        var i = 1   // 0. öge yürütülebilir dosyanın kendisi
+        while i < args.count {
+            switch args[i] {
+            case "--ornek-kart":
+                actions.append { [weak self] in self?.showSampleCentered() }
+            case "--arama" where i + 1 < args.count:
+                i += 1
+                let word = args[i]
+                actions.append { [weak self] in self?.searchCentered(word) }
+            case "--tekrar":
+                actions.append { [weak self] in self?.showReview() }
+            case "--kayitli":
+                actions.append { [weak self] in self?.showSaved() }
+            case "--ayarlar":
+                actions.append { [weak self] in self?.showSettings() }
+            case "--ekran-goruntusu-kapat" where i + 1 < args.count:
+                i += 1
+                quitAfter = TimeInterval(args[i])
+            default:
+                break
+            }
+            i += 1
+        }
+
+        // Arayüzün (durum çubuğu, pencereler) kurulmasına bir saniye tanı.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+            actions.forEach { $0() }
+            if let quitAfter, quitAfter > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + quitAfter) { NSApp.terminate(nil) }
+            }
+        }
+    }
+
+    // --arama: kutu ekranın ortasında, kelime doldurulmuş açılır ve kutunun kendi
+    // araması hemen tetiklenir; sonuç kartı kutunun yerini alır.
+    private func searchCentered(_ word: String) {
+        presentSearch(at: screenCenter(), prefill: word)
+        submitSearch(word, direction: .auto)
     }
 
     private func promptForAccessibilityIfNeeded() {
